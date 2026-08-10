@@ -1,4 +1,10 @@
-"""Read-only MiniMax Coding Plan quota API for the desktop plugin."""
+"""Read-only MiniMax Coding Plan quota API for the desktop plugin.
+
+Auth fallback chain (first match wins):
+  1. OAuth: ``minimax-oauth`` provider state (region from state)
+  2. API key (global): ``MINIMAX_API_KEY`` -> api.minimax.io
+  3. API key (China): ``MINIMAX_CN_API_KEY`` -> api.minimaxi.com
+"""
 
 from __future__ import annotations
 
@@ -9,12 +15,33 @@ import httpx
 from fastapi import APIRouter, HTTPException, Request
 
 from hermes_cli.auth import get_provider_auth_state
+from hermes_cli.config import get_env_value_prefer_dotenv
 
 router = APIRouter()
 _ENDPOINTS = {
     "global": "https://api.minimax.io/v1/api/openplatform/coding_plan/remains",
     "cn": "https://api.minimaxi.com/v1/api/openplatform/coding_plan/remains",
 }
+
+
+def _resolve_credentials() -> tuple[str, str] | None:
+    """Return ``(token, region)`` from the first auth source that has one.
+
+    Returns ``None`` if no MiniMax credentials are configured.
+    """
+    oauth_state = get_provider_auth_state("minimax-oauth") or {}
+    if oauth_state.get("access_token"):
+        region = str(oauth_state.get("region") or "global").lower()
+        return oauth_state["access_token"], region
+
+    for env_var, region in (
+        ("MINIMAX_API_KEY", "global"),
+        ("MINIMAX_CN_API_KEY", "cn"),
+    ):
+        token = (get_env_value_prefer_dotenv(env_var) or "").strip()
+        if token:
+            return token, region
+    return None
 
 
 def _number(value: Any, default: float = 0) -> float:
@@ -60,12 +87,17 @@ async def quota(request: Request) -> dict[str, Any]:
     supplied = request.query_params.get("plugin_token")
     if expected and supplied and expected != supplied:
         raise HTTPException(status_code=403, detail="Invalid desktop plugin token")
-    state = get_provider_auth_state("minimax-oauth") or {}
-    token = state.get("access_token")
-    if not token:
-        raise HTTPException(status_code=401, detail="MiniMax OAuth is not configured")
-
-    region = str(state.get("region") or "global").lower()
+    resolved = _resolve_credentials()
+    if resolved is None:
+        raise HTTPException(
+            status_code=401,
+            detail=(
+                "MiniMax is not configured. Set MINIMAX_API_KEY "
+                "(or MINIMAX_CN_API_KEY for the China endpoint), or "
+                "log in with `hermes model` (minimax-oauth)."
+            ),
+        )
+    token, region = resolved
     endpoint = _ENDPOINTS.get(region, _ENDPOINTS["global"])
     try:
         async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
